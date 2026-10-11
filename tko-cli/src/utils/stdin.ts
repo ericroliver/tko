@@ -74,6 +74,17 @@ export async function resolveContent(
   fallback: string | undefined
 ): Promise<string | undefined> {
   if (!useStdin) {
+    if (fallback === '--stdin') {
+      // Commander swallows a bare `--stdin` token as the value of a preceding
+      // value-taking option (e.g. `-d --stdin` sets description = '--stdin' and
+      // the flag itself is lost). If piped input is available, treat it as the
+      // --stdin usage; on a TTY the user genuinely asked for the literal string,
+      // so fall through and return it as-is.
+      const swallowed = await readStdin();
+      if (swallowed !== undefined) {
+        return swallowed;
+      }
+    }
     return fallback;
   }
 
