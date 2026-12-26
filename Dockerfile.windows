@@ -1,6 +1,6 @@
 # escape=`
 # =============================================================================
-# TinyTask MCP Server - Windows containers
+# TKO MCP Server - Windows containers
 # Multistage: servercore:ltsc2022 (builder) -> nanoserver:ltsc2022 (runtime)
 #
 # Node.js publishes NO official Windows container images, so Node 20 LTS is
@@ -9,7 +9,7 @@
 # has PowerShell + Expand-Archive + msiexec. The nanoserver runtime receives a
 # lean copy: node.exe, VC runtime DLLs, compiled app and prod node_modules.
 #
-# Build:   docker build -f Dockerfile.windows -t tinytask-mcp:latest .
+# Build:   docker build -f Dockerfile.windows -t tko-mcp:latest .
 #
 # Differences vs the Linux Dockerfile:
 #   - no dumb-init (does not exist on Windows); node receives signals directly
@@ -33,7 +33,7 @@ ENV PATH="C:\node;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Win
 COPY package*.json tsconfig.json ./
 COPY src ./src
 
-# Full deps for the TypeScript build. --ignore-scripts skips tinytask's
+# Full deps for the TypeScript build. --ignore-scripts skips tko's
 # "prepare" hook, which runs the Unix-only copy-assets script (mkdir -p / cp).
 RUN npm ci --ignore-scripts
 
@@ -56,7 +56,7 @@ RUN npm ci --omit=dev --ignore-scripts
 RUN npm rebuild better-sqlite3
 
 # Fail the build here if the native module cannot load (e.g. prebuild missing).
-RUN node -e "require('better-sqlite3'); console.log('better-sqlite3 native module loads OK')"
+RUN node -e "new (require('better-sqlite3'))(':memory:').close(); console.log('better-sqlite3 native module loads OK')"
 
 # --- Harvest VC++ runtime DLLs required by better_sqlite3.node ----------------
 # nanoserver does not ship the VC++ redistributable; install it here and copy
@@ -89,7 +89,9 @@ COPY --from=builder C:/app/build C:/app/build
 RUN mkdir C:\data && icacls C:\data /grant ContainerUser:(OI)(CI)F
 
 # Verify the native module really loads in the runtime image, not just builder.
-RUN node -e "require('better-sqlite3'); console.log('better_sqlite3.node loads in nanoserver')"
+RUN node -e "new (require('better-sqlite3'))(':memory:').close(); console.log('better_sqlite3.node loads in nanoserver')"
+
+ENV TKO_MODE=http TKO_DB_PATH=C:/data/tinytask.db
 
 USER ContainerUser
 

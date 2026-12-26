@@ -1,3 +1,4 @@
+import { version } from '../version.js';
 /**
  * MCP Server factory
  * Creates and configures the MCP server with all tools and resources
@@ -20,8 +21,8 @@ export function createMcpServer(
   // Create server with capabilities
   const server = new Server(
     {
-      name: 'tinytask-mcp',
-      version: '1.0.0',
+      name: 'tko-mcp',
+      version,
     },
     {
       capabilities: {
