@@ -1,6 +1,6 @@
 {
   "name": "tko-cli",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "description": "Command-line client for TKO MCP server",
   "type": "module",
   "main": "./dist/index.js",

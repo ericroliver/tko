@@ -129,9 +129,9 @@ tko task create "<title>" [-d <desc>] [-a <agent>] [-c <creator>] [-p <priority>
 # created_by is required — set TKO_AGENT env var or pass -c <creator>. assigned_to defaults to unassigned.
 
 # Get / Update / List / Archive / Delete
-tko task get <id> [--json]
+tko task get <id> [--json] [--include-comments [n]]   # latest comment included by default; bare flag = all, [n] = last N, 0 = none
 tko task update <id> [-t <title>] [-d <desc>] [-s <status>] [-a <agent>] [-p <priority>] [--tags <tags>] [--parent <id|null>] [-q <queue>]
-tko task list [-a <agent>] [-s <status>] [-q <queue>] [--parent <id>] [--exclude-subtasks] [--include-archived] [--limit <n>] [--offset <n>]
+tko task list [-a <agent>] [-s <status>] [-q <queue>] [--parent <id>] [--exclude-subtasks] [--include-archived] [--limit <n>] [--offset <n>] [--fields <fields>] [--format <format>]
 tko task archive <id>
 tko task delete <id> [-y]
 ```
@@ -184,7 +184,7 @@ tko move <id> <to-agent> [-f <from-agent>] [-m <comment>]  # Transfer task betwe
 
 ```bash
 tko comment add <task-id> "<content>" [--created-by <agent>]
-tko comment list <task-id>
+tko comment list <task-id> [--limit <n>]   # --limit: only the last N comments
 tko comment update <comment-id> "<content>"
 tko comment delete <comment-id> [-y]
 ```

@@ -238,6 +238,42 @@ Two new atomic task management tools that significantly reduce token consumption
 
 ## [Unreleased]
 
+### Changed
+- **CLI 0.8.0** — `task get` includes the latest comment by default (task #906 follow-up, field
+  feedback): agents kept forgetting to pass `--include-comments` after comments stopped being
+  included, so the most recent handoff/verification note was routinely missed. The no-flag
+  default is now equivalent to `--include-comments 1` (the newest comment only, server returns
+  ascending order so this is the last one). Bare `--include-comments` still returns the full
+  history, an explicit `--include-comments 0` omits comments entirely, and tasks without
+  comments get no `comments` key (unchanged). Client-side pruning only — no server/API changes.
+
+### Added
+- **CLI 0.7.0** — context-saving output options (task #906): `task get` now omits comments by
+  default (metadata + description only, ~88% smaller on comment-heavy tasks); pass
+  `--include-comments` to include all comments or `--include-comments N` for the N most recent.
+  Also `comment list --limit N` (only the last N comments; the header count still reports the
+  task's total), and `task list --format compact` now respects `--fields` (renders exactly the
+  requested fields, in order, instead of the hardcoded id/title/status layout). Client-side
+  truncation only — no server/API changes.
+- **CLI 0.7.3** — strict positional arity + `comment get` task cross-check (field report
+  #478: `comment get <comment-id> <task-id>` silently ignored the 2nd argument and could
+  print an unrelated task's comment with exit 0 — a silent wrong answer). All commands now
+  reject excess positional arguments ("too many arguments" error instead of silent ignore),
+  and `comment get <comment-id> [task-id]` verifies the comment belongs to the given task,
+  hard-erroring on mismatch. Verified: mismatch → exit 1 with a clear message; matching and
+  single-arg forms unchanged.
+- **CLI 0.7.2** — `task list --fields` no longer crashes the default table renderer
+  (field report, priority 3): projected tasks are missing most fields and the fixed
+  8-column layout crashed reading `priority.toString()` on undefined. The table
+  renderer now renders exactly the requested fields as dynamic columns (undefined-safe,
+  friendly headers), matching the compact/csv/json behavior. `formatPriority` is also
+  defensive against absent priorities.
+- **CLI 0.7.1** — `task update` now stamps the audit trail (task #892): sends `updated_by`
+  (defaulting to the configured agent identity, same mechanism comment add already used for
+  `created_by`), so `task_history.changed_by` is populated and `task history` shows the acting
+  agent on status/field changes instead of `—`. Explicit `updated_by` from MCP callers keeps
+  precedence; no server change required.
+
 ### Planned Features
 - Authentication and authorization
 - Multi-user support
