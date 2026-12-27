@@ -32,7 +32,7 @@ export function createSignupCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const task = await client.signupForTask(agentName);
 
         if (!task) {

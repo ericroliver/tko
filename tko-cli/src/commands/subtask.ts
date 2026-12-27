@@ -60,7 +60,7 @@ export function createSubtaskCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         // Resolve description: use stdin if --stdin flag is set, otherwise use -d option
         const description = await resolveContent(options.stdin, options.description);
@@ -134,7 +134,7 @@ export function createSubtaskCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         const subtasks = await client.getSubtasks({
           parent_task_id: parent_id,
@@ -182,7 +182,7 @@ export function createSubtaskCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         const taskTree = await client.getTaskWithSubtasks(task_id, options.recursive);
 
@@ -233,7 +233,7 @@ export function createSubtaskCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         await client.moveSubtask(subtask_id, new_parent_id);
 

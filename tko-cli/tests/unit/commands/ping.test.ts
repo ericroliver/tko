@@ -56,7 +56,7 @@ describe('ping command', () => {
     const cli = createCLI();
     await cli.parseAsync(['ping'], { from: 'user' });
 
-    expect(ensureConnected).toHaveBeenCalledWith('http://localhost:9999/mcp');
+    expect(ensureConnected).toHaveBeenCalledWith('http://localhost:9999/mcp', expect.objectContaining({ url: 'http://localhost:9999/mcp' }));
     const output = logs.join('\n');
     expect(output).toContain('reachable');
     expect(output).toContain('http://localhost:9999/mcp');

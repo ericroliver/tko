@@ -89,7 +89,7 @@ export function createTaskDeleteCommand(program: Command): void {
           }
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         // Delete each task, collecting results
         let succeeded = 0;

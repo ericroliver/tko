@@ -48,7 +48,7 @@ export function createLinkCommands(program: Command): void {
 
         const createdBy = options.createdBy || config.agent;
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const result = await client.addLink(
           parseInt(taskId),
           url,
@@ -89,7 +89,7 @@ export function createLinkCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const links = await client.listLinks(parseInt(taskId));
 
         const formatter = createFormatter(config.outputFormat, {
@@ -130,7 +130,7 @@ export function createLinkCommands(program: Command): void {
         if (options.url) updates.url = options.url;
         if (options.description) updates.description = options.description;
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.updateLink(parseInt(linkId), updates);
 
         if (!command.optsWithGlobals().json) {
@@ -163,7 +163,7 @@ export function createLinkCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.deleteLink(parseInt(linkId));
 
         if (!command.optsWithGlobals().json) {

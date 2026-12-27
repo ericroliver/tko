@@ -22,7 +22,7 @@ export function createTaskArchiveCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const task = await client.archiveTask(parseInt(id));
 
         if (command.optsWithGlobals().json) {
