@@ -268,4 +268,60 @@ describe('stdin utility', () => {
       );
     });
   });
+
+  describe('--stdin swallowed as option value (e.g. `-d --stdin`)', () => {
+    // Regression: commander consumes a bare `--stdin` token as the value of a
+    // preceding value-taking option, so `tinytask task update <id> -d --stdin`
+    // silently wrote the literal string "--stdin" as the description and never
+    // read piped input. resolveContent now detects this and reads stdin.
+
+    it('task update: should read piped stdin when --stdin follows -d', async () => {
+      const desc = 'Piped description with `backticks`';
+      await runCommand(['task', 'update', '5', '-d', '--stdin'], desc);
+
+      expect(mockClient.updateTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 5, description: desc })
+      );
+    });
+
+    it('task create: should read piped stdin when --stdin follows -d', async () => {
+      const desc = 'Piped create description';
+      await runCommand(['task', 'create', 'Test Task', '-d', '--stdin', '-a', 'dev'], desc);
+
+      expect(mockClient.createTask).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Test Task', description: desc })
+      );
+    });
+
+    it('subtask create: should read piped stdin when --stdin follows -d', async () => {
+      const desc = 'Piped subtask description';
+      await runCommand(['subtask', 'create', '100', 'Sub Task', '-d', '--stdin'], desc);
+
+      expect(mockClient.createSubtask).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Sub Task', description: desc })
+      );
+    });
+
+    it('link add: should read piped stdin when --stdin follows -d', async () => {
+      const desc = 'Piped link description';
+      await runCommand(['link', 'add', '5', 'http://example.com', '-d', '--stdin'], desc);
+
+      expect(mockClient.addLink).toHaveBeenCalledWith(5, 'http://example.com', desc, 'test-agent');
+    });
+
+    it('move: should read piped stdin when --stdin follows -m', async () => {
+      const comment = 'Piped handoff comment';
+      await runCommand(['move', '5', 'other-agent', '-m', '--stdin'], comment);
+
+      expect(mockClient.moveTask).toHaveBeenCalledWith(5, 'test-agent', 'other-agent', comment);
+    });
+
+    it('task update: should keep the literal value when -d is given "--stdin" without piped input', async () => {
+      await runCommand(['task', 'update', '5', '-d', '--stdin']);
+
+      expect(mockClient.updateTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 5, description: '--stdin' })
+      );
+    });
+  });
 });
