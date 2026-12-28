@@ -202,6 +202,60 @@ function requestBody(schema: z.ZodTypeAny, description = 'Request body'): JsonSc
 
 function buildPaths(): Record<string, Record<string, JsonSchema>> {
   return {
+    // ─── Identity ──────────────────────────────────────────
+
+    '/api/v1/me': {
+      get: {
+        summary: 'Who am I',
+        description:
+          'Returns the caller identity. In TKO_AUTH_MODE=required this reflects the verified bearer-token principal (Keycloak subject, roles, and resolved TKO agent alias); in legacy-local mode the server is unauthenticated.',
+        operationId: 'getMe',
+        tags: ['Agents'],
+        responses: {
+          '200': {
+            description: 'Caller identity for the current auth mode',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['authenticated', 'mode'],
+                  properties: {
+                    authenticated: { type: 'boolean' },
+                    mode: { type: 'string', enum: ['required', 'legacy-local'] },
+                    identity: {
+                      type: 'object',
+                      description: 'Present only when authenticated=true',
+                      properties: {
+                        kind: { type: 'string', enum: ['user', 'service'] },
+                        subject: { type: 'string' },
+                        issuer: { type: 'string' },
+                        clientId: { type: 'string' },
+                        username: { type: 'string' },
+                        roles: { type: 'array', items: { type: 'string' } },
+                        alias: {
+                          type: 'string',
+                          nullable: true,
+                          description: 'TKO agent alias resolved from TKO_AGENT_ALIASES',
+                        },
+                        actions: {
+                          type: 'array',
+                          items: {
+                            type: 'string',
+                            enum: ['read', 'write', 'assign', 'manage', 'delete'],
+                          },
+                        },
+                        expiresAt: { type: 'number' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+
     // ─── Tasks ───────────────────────────────────────────
 
     '/api/v1/tasks': {
@@ -1037,6 +1091,28 @@ function buildPaths(): Record<string, Record<string, JsonSchema>> {
  * Generate the complete OpenAPI 3.0 specification for the TKO REST adapter.
  */
 export function generateOpenApiSpec(): Record<string, unknown> {
+  const paths = buildPaths();
+
+  // Every REST operation is authenticated and policy-checked when
+  // TKO_AUTH_MODE=required, so document 401 (challenge) and 403 (policy
+  // denial) responses on all of them. Spec generation is auth-mode agnostic.
+  const unauthorized: JsonSchema = {
+    description: 'Authentication required — bearer token missing, expired, or invalid',
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+  };
+  const forbidden: JsonSchema = {
+    description: 'Authenticated principal is not permitted to perform this action',
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+  };
+  for (const operations of Object.values(paths)) {
+    for (const operation of Object.values(operations)) {
+      const responses = operation.responses as Record<string, JsonSchema> | undefined;
+      if (!responses || typeof responses !== 'object') continue;
+      if (!responses['401']) responses['401'] = unauthorized;
+      if (!responses['403']) responses['403'] = forbidden;
+    }
+  }
+
   return {
     openapi: '3.0.3',
     info: {
@@ -1062,8 +1138,18 @@ export function generateOpenApiSpec(): Record<string, unknown> {
       { name: 'Comments', description: 'Task comment operations' },
       { name: 'Links', description: 'Task link/artifact operations' },
     ],
-    paths: buildPaths(),
+    security: [{ bearerAuth: [] }],
+    paths,
     components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+          description:
+            'OIDC bearer token (JWT) issued by the configured identity provider with audience "tko-api".',
+        },
+      },
       schemas: buildComponentSchemas(),
     },
   };

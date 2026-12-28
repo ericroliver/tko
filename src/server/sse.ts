@@ -12,6 +12,16 @@ import { v4 as uuidv4 } from 'uuid';
 import { createMcpServer } from './mcp-server.js';
 import { createRestRouter } from './rest.js';
 import { generateOpenApiSpec } from './openapi.js';
+import {
+  createAuthMiddleware,
+  createAuthContext,
+  isPublicPath,
+  loadAuthConfig,
+  protectedResourceMetadata,
+  AuditLogger,
+  type AuthConfig,
+  type AuthenticatedPrincipal,
+} from '../auth/index.js';
 
 /**
  * Configuration options for SSE server
@@ -19,6 +29,16 @@ import { generateOpenApiSpec } from './openapi.js';
 export interface SseServerOptions {
   port?: number;
   host?: string;
+  /** Auth configuration (loaded from the environment when omitted). */
+  auth?: AuthConfig;
+  /** Audit logger for identity records (created per instance when omitted). */
+  audit?: AuditLogger;
+}
+
+/** Stable identity key used to bind an SSE session to its authenticated caller. */
+function identityKey(principal: AuthenticatedPrincipal | null): string {
+  if (!principal) return 'legacy';
+  return `${principal.issuer}|${principal.subject}|${principal.clientId ?? ''}`;
 }
 
 /**
@@ -37,8 +57,18 @@ export async function startSseServer(
     options?.port ?? parseInt((process.env.TKO_PORT ?? process.env.TINYTASK_PORT) || '3000');
   const host = options?.host ?? process.env.TKO_HOST ?? process.env.TINYTASK_HOST ?? '0.0.0.0';
 
-  // Store active transports by session ID - each session gets its own MCP Server instance
-  const sessions = new Map<string, { transport: SSEServerTransport; server: Server }>();
+  // Auth boundary configuration (TKO_AUTH_MODE). Injected by index.ts; loaded
+  // from the environment when the transport is started directly (tests).
+  const auth = options?.auth ?? loadAuthConfig();
+  const audit = options?.audit ?? new AuditLogger();
+  const authHandler = createAuthMiddleware(auth);
+
+  // Store active transports by session ID - each session gets its own MCP
+  // Server instance plus the identity binding established on GET /mcp.
+  const sessions = new Map<
+    string,
+    { transport: SSEServerTransport; server: Server; identityKey: string }
+  >();
 
   // Middleware - but NOT for /mcp POST (it needs raw stream)
   app.use((req, res, next) => {
@@ -54,12 +84,29 @@ export async function startSseServer(
   app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') {
       res.sendStatus(200);
     } else {
       next();
     }
+  });
+
+  // ─── Auth boundary (TKO 1) ────────────────────────────────
+  // Every route below this point requires authentication except the public
+  // metadata/health endpoints. GET and POST on /mcp are each authenticated
+  // independently; POST is additionally bound to the session identity below.
+  app.use((req, res, next) => {
+    if (req.method === 'OPTIONS' || isPublicPath(req.path)) {
+      next();
+      return;
+    }
+    authHandler(req, res, next);
+  });
+
+  // RFC 9728 protected resource metadata (public)
+  app.get('/.well-known/oauth-protected-resource', (req, res) => {
+    res.json(protectedResourceMetadata(auth, req));
   });
 
   // Health check endpoint
@@ -73,9 +120,12 @@ export async function startSseServer(
   });
 
   // REST API adapter for Shogun test coverage
-  app.use('/api/v1', createRestRouter(taskService, commentService, linkService, queueService));
+  app.use(
+    '/api/v1',
+    createRestRouter(taskService, commentService, linkService, queueService, { auth, audit })
+  );
 
-  // OpenAPI specification endpoint
+  // OpenAPI specification endpoint (public — spec only, no data)
   app.get('/openapi.json', (_req, res) => {
     res.json(generateOpenApiSpec());
   });
@@ -92,11 +142,25 @@ export async function startSseServer(
     const transport = new SSEServerTransport('/mcp', res);
     const sessionId = transport.sessionId;
 
-    // Create a NEW MCP Server instance for this session
-    const sessionServer = createMcpServer(taskService, commentService, linkService, queueService);
+    // Bind this session to the authenticated caller's identity. Every later
+    // POST on this session must present the same verified identity (session
+    // IDs are never credentials).
+    const requestPrincipal = req.authPrincipal ?? null;
+    const sessionIdentity = identityKey(requestPrincipal);
+
+    // Create a NEW MCP Server instance for this session, bound to the
+    // request's auth context so tools resolve the verified actor.
+    const requestContext = createAuthContext(auth, requestPrincipal, req.correlationId);
+    const sessionServer = createMcpServer(
+      taskService,
+      commentService,
+      linkService,
+      queueService,
+      requestContext
+    );
 
     // Store session with its own server instance
-    sessions.set(sessionId, { transport, server: sessionServer });
+    sessions.set(sessionId, { transport, server: sessionServer, identityKey: sessionIdentity });
 
     logger.info('✅ SSE SESSION ESTABLISHED', {
       sessionId,
@@ -225,6 +289,25 @@ export async function startSseServer(
         sessionCount: sessions.size,
       });
       res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+
+    // Bind the POST to the session's authenticated identity: a different
+    // (or missing) verified principal must not ride on someone else's
+    // session ID.
+    const postIdentity = identityKey(req.authPrincipal ?? null);
+    if (postIdentity !== session.identityKey) {
+      logger.warn('SSE POST identity mismatch — denying', {
+        requestId,
+        sessionId,
+        sessionIdentity: session.identityKey,
+        postIdentity,
+      });
+      audit?.recordDenial(
+        createAuthContext(auth, req.authPrincipal ?? null, req.correlationId),
+        { outcome: 'deny', action: 'auth', detail: 'SSE session identity mismatch' }
+      );
+      res.status(403).json({ error: 'Session identity mismatch' });
       return;
     }
 

@@ -11,6 +11,15 @@ import { logger } from '../utils/index.js';
 import { createMcpServer } from './mcp-server.js';
 import { createRestRouter } from './rest.js';
 import { generateOpenApiSpec } from './openapi.js';
+import {
+  createAuthMiddleware,
+  createAuthContext,
+  isPublicPath,
+  loadAuthConfig,
+  protectedResourceMetadata,
+  AuditLogger,
+  type AuthConfig,
+} from '../auth/index.js';
 
 /**
  * Configuration options for Streamable HTTP server
@@ -18,6 +27,10 @@ import { generateOpenApiSpec } from './openapi.js';
 export interface StreamableHttpServerOptions {
   port?: number;
   host?: string;
+  /** Auth configuration (loaded from the environment when omitted). */
+  auth?: AuthConfig;
+  /** Audit logger for identity records (created per instance when omitted). */
+  audit?: AuditLogger;
 }
 
 /**
@@ -36,11 +49,18 @@ export async function startStreamableHttpServer(
     options?.port ?? parseInt((process.env.TKO_PORT ?? process.env.TINYTASK_PORT) || '3000');
   const host = options?.host ?? process.env.TKO_HOST ?? process.env.TINYTASK_HOST ?? '0.0.0.0';
 
-  // Store active transports by session ID - each session gets its own MCP Server instance
-  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: Server }>();
+  // Auth boundary configuration (TKO_AUTH_MODE). Injected by index.ts; loaded
+  // from the environment when the transport is started directly (tests).
+  const auth = options?.auth ?? loadAuthConfig();
+  const audit = options?.audit ?? new AuditLogger();
+  const authHandler = createAuthMiddleware(auth);
 
-  // Middleware
-  app.use(express.json());
+  // Track active one-shot request handlers so graceful shutdown can close them.
+  const activeHandlers = new Set<{ transport: StreamableHTTPServerTransport; server: Server }>();
+
+  // Middleware — bounded body size, then the auth boundary on every route
+  // except the public metadata/health endpoints.
+  app.use(express.json({ limit: '2mb' }));
 
   // Handle malformed JSON errors with 400 instead of 500
   app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -55,12 +75,28 @@ export async function startStreamableHttpServer(
   app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Mcp-Session-Id, Authorization');
     if (req.method === 'OPTIONS') {
       res.sendStatus(200);
     } else {
       next();
     }
+  });
+
+  // ─── Auth boundary (TKO 1) ────────────────────────────────
+  // Every route below this point requires authentication except the public
+  // metadata/health endpoints. CORS preflight is answered above.
+  app.use((req, res, next) => {
+    if (req.method === 'OPTIONS' || isPublicPath(req.path)) {
+      next();
+      return;
+    }
+    authHandler(req, res, next);
+  });
+
+  // RFC 9728 protected resource metadata (public)
+  app.get('/.well-known/oauth-protected-resource', (req, res) => {
+    res.json(protectedResourceMetadata(auth, req));
   });
 
   // Health check endpoint
@@ -71,14 +107,17 @@ export async function startStreamableHttpServer(
       timestamp: new Date().toISOString(),
       database: 'connected',
       uptime: process.uptime(),
-      sessionCount: sessions.size,
+      sessionCount: activeHandlers.size,
     });
   });
 
   // REST API adapter for Shogun test coverage
-  app.use('/api/v1', createRestRouter(taskService, commentService, linkService, queueService));
+  app.use(
+    '/api/v1',
+    createRestRouter(taskService, commentService, linkService, queueService, { auth, audit })
+  );
 
-  // OpenAPI specification endpoint
+  // OpenAPI specification endpoint (public — spec only, no data)
   app.get('/openapi.json', (_req, res) => {
     res.json(generateOpenApiSpec());
   });
@@ -89,41 +128,55 @@ export async function startStreamableHttpServer(
 
     logger.info('🌐 STREAMABLE HTTP REQUEST', {
       method: req.method,
-      currentSessionCount: sessions.size,
+      currentSessionCount: activeHandlers.size,
       clientIp: req.ip,
       timestamp: new Date().toISOString(),
     });
 
-    // For new requests, create transport and session
-    // The transport itself manages session IDs
-    const transport = new StreamableHTTPServerTransport();
-    const sessionServer = createMcpServer(taskService, commentService, linkService, queueService);
+    // Stateless mode: a fresh transport + server per request, closed when the
+    // response finishes. Session identifiers are never credentials; identity
+    // is re-verified from the bearer token on every request.
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const requestContext = createAuthContext(auth, req.authPrincipal ?? null, req.correlationId);
+    const sessionServer = createMcpServer(
+      taskService,
+      commentService,
+      linkService,
+      queueService,
+      requestContext
+    );
 
-    const sessionId = transport.sessionId || 'unknown';
+    activeHandlers.add({ transport, server: sessionServer });
 
-    logger.info('✨ CREATING NEW SESSION', {
-      sessionId,
-      timestamp: new Date().toISOString(),
-    });
-
-    sessions.set(sessionId, { transport, server: sessionServer });
-
-    logger.info('🔗 CONNECTING SESSION SERVER TO TRANSPORT', {
-      sessionId,
+    logger.info('✨ CREATING STATELESS REQUEST HANDLER', {
+      correlationId: requestContext.correlationId,
       timestamp: new Date().toISOString(),
     });
 
     await sessionServer.connect(transport);
 
-    logger.info('✅ SESSION ESTABLISHED', {
-      sessionId,
-      totalActiveSessions: sessions.size,
-      timestamp: new Date().toISOString(),
+    // Guaranteed close when the response ends (including streaming GETs).
+    res.on('close', () => {
+      activeHandlers.forEach((entry) => {
+        if (entry.transport === transport) {
+          activeHandlers.delete(entry);
+        }
+      });
+      transport.close().catch((err: unknown) => {
+        logger.error('Error closing request transport', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      sessionServer.close().catch((err: unknown) => {
+        logger.error('Error closing request server', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     });
 
     try {
       logger.info('🔄 HANDLING REQUEST VIA TRANSPORT', {
-        sessionId,
+        correlationId: requestContext.correlationId,
         method: req.method,
         timestamp: new Date().toISOString(),
       });
@@ -135,7 +188,7 @@ export async function startStreamableHttpServer(
       const duration = Date.now() - startTime;
 
       logger.info('✅ REQUEST COMPLETED', {
-        sessionId,
+        correlationId: requestContext.correlationId,
         duration: `${duration}ms`,
         statusCode: res.statusCode,
         timestamp: new Date().toISOString(),
@@ -144,7 +197,7 @@ export async function startStreamableHttpServer(
       const duration = Date.now() - startTime;
 
       logger.error('❌ REQUEST FAILED', {
-        sessionId,
+        correlationId: requestContext.correlationId,
         duration: `${duration}ms`,
         error: error instanceof Error ? error.message : String(error),
         stack: error instanceof Error ? error.stack : undefined,
@@ -200,14 +253,14 @@ export async function startStreamableHttpServer(
     httpServer.close(async () => {
       logger.info('Server closed');
 
-      // Close all session servers
-      for (const [sessionId, session] of sessions.entries()) {
-        logger.info(`Closing session: ${sessionId}`);
-        await session.server.close().catch((err) => {
-          logger.error(`Error closing session ${sessionId}`, { error: err });
+      // Close all active one-shot request handlers
+      for (const [index, handler] of Array.from(activeHandlers.entries()).entries()) {
+        logger.info(`Closing request handler: ${index}`);
+        await handler[1].server.close().catch((err) => {
+          logger.error(`Error closing request handler ${index}`, { error: err });
         });
       }
-      sessions.clear();
+      activeHandlers.clear();
 
       process.exit(0);
     });

@@ -9,6 +9,85 @@ import { TaskService, CommentService, LinkService, QueueService } from '../servi
 import { toolDefinitions, toolSchemas } from './tool-definitions.js';
 import { logger } from '../utils/index.js';
 import {
+  AuditLogger,
+  assertAllowed,
+  resolveActor,
+  type AuthContext,
+  type PolicyAction,
+} from '../auth/index.js';
+import { AuthError } from '../auth/index.js';
+
+/**
+ * Tool policy catalog (TKO 2).
+ *
+ * Every tool is classified with a policy action; unclassified tools are
+ * denied by default in required mode. `actorFields` are overwritten with the
+ * server-resolved actor (verified identity -> alias) so callers cannot
+ * spoof attribution. `targetFields` are routing metadata (assignment
+ * destinations) validated separately where ownership rules apply.
+ */
+interface ToolPolicySpec {
+  action: PolicyAction;
+  actorFields?: string[];
+  targetFields?: string[];
+}
+
+const TOOL_POLICY: Record<string, ToolPolicySpec> = {
+  // Tasks
+  create_task: { action: 'write', actorFields: ['created_by'], targetFields: ['assigned_to'] },
+  create_subtask: { action: 'write', actorFields: ['created_by'], targetFields: ['assigned_to'] },
+  update_task: { action: 'write', actorFields: ['updated_by'], targetFields: ['assigned_to'] },
+  delete_task: { action: 'delete' },
+  archive_task: { action: 'manage' },
+  get_task: { action: 'read' },
+  get_task_history: { action: 'read' },
+  list_tasks: { action: 'read' },
+  get_my_queue: { action: 'read', actorFields: ['agent_name'] },
+  signup_for_task: { action: 'write', actorFields: ['agent_name'] },
+  move_task: { action: 'write', actorFields: ['current_agent'], targetFields: ['new_agent'] },
+  get_subtasks: { action: 'read' },
+  get_task_with_subtasks: { action: 'read' },
+  move_subtask: { action: 'write' },
+  // Comments
+  add_comment: { action: 'write', actorFields: ['created_by'] },
+  update_comment: { action: 'write' },
+  delete_comment: { action: 'write' },
+  list_comments: { action: 'read' },
+  get_comment: { action: 'read' },
+  move_comment: { action: 'write' },
+  // Links
+  add_link: { action: 'write', actorFields: ['created_by'] },
+  update_link: { action: 'write' },
+  delete_link: { action: 'write' },
+  list_links: { action: 'read' },
+  // Queues
+  list_queues: { action: 'read' },
+  get_queue_stats: { action: 'read' },
+  add_task_to_queue: { action: 'write' },
+  remove_task_from_queue: { action: 'write' },
+  move_task_to_queue: { action: 'write' },
+  get_queue_tasks: { action: 'read' },
+  clear_queue: { action: 'manage' },
+};
+
+/** Infer the audit resource type from a tool name. */
+function resourceTypeFor(toolName: string): string {
+  if (toolName.startsWith('create_subtask') || toolName.includes('subtask')) return 'task';
+  if (toolName.includes('comment')) return 'comment';
+  if (toolName.includes('link')) return 'link';
+  if (toolName.includes('queue')) return 'queue';
+  return 'task';
+}
+
+/** Best-effort resource id from tool arguments for audit records. */
+function resourceIdFor(args: Record<string, unknown>): string | number | undefined {
+  const candidate =
+    args.task_id ?? args.id ?? args.subtask_id ?? args.comment_id ?? args.parent_task_id;
+  if (typeof candidate === 'number') return candidate;
+  if (typeof candidate === 'string') return candidate;
+  return undefined;
+}
+import {
   createTaskHandler,
   updateTaskHandler,
   getTaskHandler,
@@ -82,13 +161,19 @@ import type {
 
 /**
  * Register MCP tool handlers with the server
+ *
+ * @param authCtx per-request auth context (TKO 2). Undefined means legacy
+ *   local trust (stdio or un-wired construction): all tools allowed, actor
+ *   fields pass through unchanged.
  */
 export function registerToolHandlers(
   server: Server,
   taskService: TaskService,
   commentService: CommentService,
   linkService: LinkService,
-  queueService: QueueService
+  queueService: QueueService,
+  authCtx?: AuthContext,
+  audit?: AuditLogger
 ): void {
   // Handler for tools/list request
   server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -124,6 +209,72 @@ export function registerToolHandlers(
       // Parse and validate arguments
       const validatedArgs = schema.parse(args || {});
       logger.debug(`Tool arguments validated: ${name}`);
+
+      // ─── Authorization + actor resolution (TKO 2) ──────────
+      // legacy-local (authCtx undefined) keeps the previous behaviour.
+      const spec = TOOL_POLICY[name];
+      if (authCtx && authCtx.mode === 'required') {
+        const ctx = authCtx;
+        const mutableArgs = validatedArgs as Record<string, unknown>;
+        const denyResult = (message: string): {
+          content: Array<{ type: 'text'; text: string }>;
+          isError: true;
+        } => ({ content: [{ type: 'text', text: message }], isError: true });
+
+        try {
+          if (!spec) {
+            // Deny unclassified operations by default.
+            throw new AuthError(
+              'access_denied',
+              `Access denied: tool "${name}" is not classified for authenticated use`,
+              403
+            );
+          }
+
+          // Server-resolved actor: overwrite actor fields with the verified
+          // identity's alias; reject caller-supplied mismatches.
+          for (const field of spec.actorFields ?? []) {
+            const supplied = mutableArgs[field];
+            const actor = resolveActor(ctx, typeof supplied === 'string' ? supplied : undefined);
+            if (actor !== undefined) {
+              mutableArgs[field] = actor;
+            }
+          }
+
+          // Ownership-sensitive rules require the stronger 'assign' action:
+          //  - move_task to a different agent than the acting identity
+          //  - update_task reassigning a task currently owned by someone else
+          if (name === 'move_task') {
+            const current = String(mutableArgs.current_agent ?? '');
+            const target = String(mutableArgs.new_agent ?? '');
+            assertAllowed(ctx, target === current ? 'write' : 'assign', `task:${mutableArgs.task_id}`);
+          } else if (
+            name === 'update_task' &&
+            mutableArgs.assigned_to !== undefined &&
+            mutableArgs.assigned_to !== null
+          ) {
+            const task = taskService.get(Number(mutableArgs.id));
+            const actor = typeof mutableArgs.updated_by === 'string' ? mutableArgs.updated_by : undefined;
+            if (task && task.assigned_to && task.assigned_to !== actor) {
+              assertAllowed(ctx, 'assign', `task:${mutableArgs.id}`);
+            }
+          } else {
+            assertAllowed(ctx, spec.action, `${resourceTypeFor(name)}:${resourceIdFor(mutableArgs) ?? ''}`);
+          }
+        } catch (error) {
+          if (error instanceof AuthError) {
+            audit?.recordDenial(ctx, {
+              outcome: 'deny',
+              action: spec?.action ?? 'read',
+              resourceType: resourceTypeFor(name),
+              resourceId: resourceIdFor(validatedArgs as Record<string, unknown>),
+              detail: error.message,
+            });
+            return denyResult(error.message);
+          }
+          throw error;
+        }
+      }
 
       // Route to appropriate handler
       let result;
@@ -261,6 +412,22 @@ export function registerToolHandlers(
         timestamp: new Date().toISOString(),
       });
       logger.debug('Tool execution result details', { name, result });
+
+      // Audit successful mutations with the verified identity (TKO 2).
+      if (authCtx && authCtx.mode === 'required' && spec && !result.isError) {
+        audit?.recordMutation(authCtx, {
+          outcome: 'allow',
+          action: spec.action,
+          resourceType: resourceTypeFor(name),
+          resourceId: resourceIdFor(validatedArgs as Record<string, unknown>),
+          target:
+            typeof (validatedArgs as Record<string, unknown>).new_agent === 'string'
+              ? String((validatedArgs as Record<string, unknown>).new_agent)
+              : typeof (validatedArgs as Record<string, unknown>).assigned_to === 'string'
+                ? String((validatedArgs as Record<string, unknown>).assigned_to)
+                : undefined,
+        });
+      }
 
       return result;
     } catch (error) {

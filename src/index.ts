@@ -11,6 +11,7 @@ import { TaskService, CommentService, LinkService, QueueService } from './servic
 import { createMcpServer } from './server/mcp-server.js';
 import { startStdioServer } from './server/stdio.js';
 import { startHttpServer } from './server/http.js';
+import { loadAuthConfig } from './auth/index.js';
 import { logger } from './utils/index.js';
 import { EventBus } from './events/event-bus.js';
 import type { SignalRBroadcaster } from './events/signalr-broadcaster.js';
@@ -50,6 +51,10 @@ async function main() {
       throw new Error(`Invalid port: ${port}. Must be between 1 and 65535`);
     }
 
+    // Load auth configuration — fails closed (refuses to start) in required
+    // mode when TKO_OIDC_ISSUER is missing/invalid.
+    const auth = loadAuthConfig();
+
     // Determine actual transport for display
     const enableSse = (process.env.TKO_ENABLE_SSE ?? process.env.TINYTASK_ENABLE_SSE) === 'true';
     const httpTransport = enableSse ? 'SSE (legacy)' : 'Streamable HTTP';
@@ -71,6 +76,11 @@ async function main() {
     logger.info(`Database: ${dbPath}`);
     logger.info(`Log Level (env): ${logLevelEnv}`);
     logger.info(`Log Level (actual): ${logger.getLevelName()}`);
+    logger.info(
+      auth.mode === 'required'
+        ? `Auth: required (OIDC issuer: ${auth.issuer}, audience: ${auth.audience})`
+        : 'Auth: legacy-local (unauthenticated — all callers trusted)'
+    );
     if (mode === 'http' || mode === 'both') {
       logger.info(`Host: ${host}`);
       logger.info(`Port: ${port}`);
@@ -84,6 +94,21 @@ async function main() {
       logger.info('SignalR: disabled');
     }
     logger.info('='.repeat(50));
+
+    // Auth mode warnings (prominent, once at startup)
+    if (auth.mode === 'legacy-local') {
+      logger.warn(
+        '⚠️  AUTH IS DISABLED (legacy-local mode): every caller is trusted and every actor name is ' +
+          'self-declared. Set TKO_AUTH_MODE=required with TKO_OIDC_ISSUER to enforce OIDC bearer auth.'
+      );
+    }
+    if (auth.mode === 'required' && (mode === 'stdio' || mode === 'both')) {
+      logger.warn(
+        '⚠️  TKO_AUTH_MODE=required with the stdio transport: stdio callers cannot present bearer ' +
+          'tokens, so the stdio channel runs with full local trust (dev workflows only). ' +
+          'Do not use stdio in authenticated deployments.'
+      );
+    }
 
     // Test trace logging
     logger.trace('Trace logging is active - this message should only appear at TRACE level');
@@ -168,7 +193,11 @@ async function main() {
 
     if (mode === 'http' || mode === 'both') {
       console.error('Starting HTTP transport...');
-      await startHttpServer(taskService, commentService, linkService, queueService, { port, host });
+      await startHttpServer(taskService, commentService, linkService, queueService, {
+        port,
+        host,
+        auth,
+      });
       console.error('✓ HTTP transport started');
     }
 
