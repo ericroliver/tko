@@ -14,6 +14,22 @@ import { CommentService } from '../services/comment-service.js';
 import { LinkService } from '../services/link-service.js';
 import { QueueService } from '../services/queue-service.js';
 import { logger } from '../utils/index.js';
+import {
+  requireAction,
+  requireActor,
+  auditMutation,
+  aliasForPrincipal,
+  actionsForPrincipal,
+  loadAuthConfig,
+  type AuditLogger,
+  type AuthConfig,
+} from '../auth/index.js';
+
+/** Options for the REST router (auth boundary context). */
+export interface RestRouterOptions {
+  auth?: AuthConfig;
+  audit?: AuditLogger;
+}
 
 // ─── Validation Helpers ───────────────────────────────────
 
@@ -122,10 +138,15 @@ function parseQueryExcludeStatus(param: string | undefined): {
 /**
  * Validate the body of POST /tasks and PATCH /tasks/:id for type-correctness.
  * Returns an error string if validation fails, or undefined if valid.
+ *
+ * @param actorResolved true when the server resolved the actor from the
+ *   verified identity (TKO OIDC mode) — the legacy created_by requirement is
+ *   then satisfied by the server.
  */
 function validateTaskBodyFields(
   body: Record<string, unknown>,
-  isPatch: boolean
+  isPatch: boolean,
+  actorResolved = false
 ): string | undefined {
   // title: must be a string if present
   if (body.title !== undefined) {
@@ -179,9 +200,11 @@ function validateTaskBodyFields(
     return 'assigned_to must be a string';
   }
 
-  // created_by: required for task creation (not for updates)
+  // created_by: required for task creation (not for updates) unless the
+  // server resolved the actor from the verified identity.
   if (
     !isPatch &&
+    !actorResolved &&
     (!body.created_by ||
       (typeof body.created_by === 'string' && body.created_by.trim().length === 0))
   ) {
@@ -198,14 +221,21 @@ function validateTaskBodyFields(
 
 /**
  * Create the REST API router with all endpoints.
+ *
+ * Every route is policy-guarded (TKO 2). In legacy-local mode (no auth
+ * configured) the guards allow everything and actor fields pass through
+ * unchanged — identical to the pre-OIDC behaviour.
  */
 export function createRestRouter(
   taskService: TaskService,
   commentService: CommentService,
   linkService: LinkService,
-  queueService: QueueService
+  queueService: QueueService,
+  options?: RestRouterOptions
 ): Router {
   const router = Router();
+  const auth = options?.auth ?? loadAuthConfig();
+  const audit = options?.audit;
 
   // ─── Middleware ──────────────────────────────────────────
 
@@ -218,13 +248,46 @@ export function createRestRouter(
     next();
   });
 
+  // ─── Caller identity (TKO 1) ─────────────────────────────
+
+  // GET /api/v1/me — the caller's own safe effective identity
+  router.get('/me', (req: Request, res: Response) => {
+    const principal = req.authPrincipal ?? null;
+    if (!principal) {
+      // Legacy-local mode: no verified identity exists.
+      res.json({ authenticated: false, mode: 'legacy-local' });
+      return;
+    }
+    const alias = principal ? aliasForPrincipal(auth, principal) : undefined;
+    res.json({
+      authenticated: true,
+      mode: 'required',
+      identity: {
+        kind: principal.kind,
+        subject: principal.subject,
+        issuer: principal.issuer,
+        clientId: principal.clientId ?? null,
+        username: principal.username ?? null,
+        roles: principal.roles,
+        alias: alias ?? null,
+        actions: Array.from(actionsForPrincipal(principal)).sort(),
+        expiresAt: principal.expiresAt ?? null,
+      },
+    });
+  });
+
   // ─── Tasks ───────────────────────────────────────────────
 
   // POST /api/v1/tasks — create_task
   router.post('/tasks', (req: Request, res: Response) => {
     try {
-      // Validate body field types
-      const validationError = validateTaskBodyFields(req.body, false);
+      const ctx = requireAction(req, res, auth, audit, 'write', 'task');
+      if (!ctx) return;
+      const actor = requireActor(req, res, ctx, audit, req.body?.created_by);
+      if (actor === null) return;
+
+      // Validate body field types (actor resolved server-side in OIDC mode)
+      const validationError = validateTaskBodyFields(req.body, false, actor !== undefined);
       if (validationError) {
         res.status(400).json({ error: validationError });
         return;
@@ -234,13 +297,20 @@ export function createRestRouter(
         title: req.body.title,
         description: req.body.description,
         assigned_to: req.body.assigned_to,
-        created_by: req.body.created_by,
+        created_by: actor ?? req.body.created_by,
         priority: req.body.priority,
         tags: req.body.tags,
         parent_task_id: req.body.parent_task_id,
         queue_name: req.body.queue_name,
         blocked_by_task_id: req.body.blocked_by_task_id,
         auto_promote: req.body.auto_promote,
+      });
+      auditMutation(audit, ctx, {
+        outcome: 'allow',
+        action: 'write',
+        resourceType: 'task',
+        resourceId: task.id,
+        target: req.body.assigned_to,
       });
       res.status(201).json(task);
     } catch (e) {
@@ -251,6 +321,7 @@ export function createRestRouter(
   // GET /api/v1/tasks — list_tasks
   router.get('/tasks', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', 'task')) return;
       // Validate query parameters
       const statusResult = parseQueryStatus(req.query.status as string | undefined);
       if (statusResult.error) {
@@ -340,6 +411,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:id — get_task
   router.get('/tasks/:id', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.id}`)) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
@@ -359,6 +431,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:id/history — audit trail for a task (chronological, oldest first)
   router.get('/tasks/:id/history', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.id}`)) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
@@ -385,8 +458,26 @@ export function createRestRouter(
         return;
       }
 
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${id}`);
+      if (!ctx) return;
+      const actor = requireActor(req, res, ctx, audit, req.body?.updated_by);
+      if (actor === null) return;
+
+      // Ownership-sensitive rule (TKO 2): reassigning a task currently
+      // assigned to someone else requires the stronger 'assign' action.
+      if (req.body?.assigned_to !== undefined && req.body?.assigned_to !== null) {
+        const current = taskService.get(id);
+        const reassigningOthers =
+          current?.assigned_to !== undefined &&
+          current?.assigned_to !== null &&
+          current?.assigned_to !== actor;
+        if (reassigningOthers && !requireAction(req, res, auth, audit, 'assign', `task:${id}`)) {
+          return;
+        }
+      }
+
       // Validate body field types (partial validation for PATCH)
-      const validationError = validateTaskBodyFields(req.body, true);
+      const validationError = validateTaskBodyFields(req.body, true, actor !== undefined);
       if (validationError) {
         res.status(400).json({ error: validationError });
         return;
@@ -403,7 +494,14 @@ export function createRestRouter(
         queue_name: req.body.queue_name,
         blocked_by_task_id: req.body.blocked_by_task_id,
         auto_promote: req.body.auto_promote,
-        updated_by: req.body.updated_by,
+        updated_by: actor,
+      });
+      auditMutation(audit, ctx, {
+        outcome: 'allow',
+        action: 'write',
+        resourceType: 'task',
+        resourceId: task.id,
+        target: req.body.assigned_to,
       });
       res.json(task);
     } catch (e) {
@@ -424,7 +522,10 @@ export function createRestRouter(
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
         return;
       }
+      const ctx = requireAction(req, res, auth, audit, 'delete', `task:${id}`);
+      if (!ctx) return;
       taskService.delete(id);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'delete', resourceType: 'task', resourceId: id });
       res.json({ success: true, id });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -444,7 +545,10 @@ export function createRestRouter(
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
         return;
       }
+      const ctx = requireAction(req, res, auth, audit, 'manage', `task:${id}`);
+      if (!ctx) return;
       const task = taskService.archive(id);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'manage', resourceType: 'task', resourceId: id });
       res.json(task);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -467,8 +571,13 @@ export function createRestRouter(
         return;
       }
 
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${parentTaskId}`);
+      if (!ctx) return;
+      const actor = requireActor(req, res, ctx, audit, req.body?.created_by);
+      if (actor === null) return;
+
       // Validate body field types (same validation as POST /tasks)
-      const validationError = validateTaskBodyFields(req.body, false);
+      const validationError = validateTaskBodyFields(req.body, false, actor !== undefined);
       if (validationError) {
         res.status(400).json({ error: validationError });
         return;
@@ -478,10 +587,17 @@ export function createRestRouter(
         title: req.body.title,
         description: req.body.description,
         assigned_to: req.body.assigned_to,
-        created_by: req.body.created_by,
+        created_by: actor ?? req.body.created_by,
         priority: req.body.priority,
         tags: req.body.tags,
         queue_name: req.body.queue_name,
+      });
+      auditMutation(audit, ctx, {
+        outcome: 'allow',
+        action: 'write',
+        resourceType: 'task',
+        resourceId: task.id,
+        target: req.body.assigned_to,
       });
       res.status(201).json(task);
     } catch (e) {
@@ -497,6 +613,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:parentId/subtasks — get_subtasks
   router.get('/tasks/:parentId/subtasks', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.parentId}`)) return;
       const parentId = parseInt(req.params.parentId, 10);
       const recursive = req.query.recursive === 'true';
       const include_archived = req.query.include_archived === 'true';
@@ -510,6 +627,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:id/hierarchy — get_task_with_subtasks
   router.get('/tasks/:id/hierarchy', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.id}`)) return;
       const taskId = parseInt(req.params.id, 10);
       const recursive = req.query.recursive !== 'false'; // default true
       const result = taskService.getTaskWithSubtasks(taskId, recursive);
@@ -526,6 +644,8 @@ export function createRestRouter(
   // PATCH /api/v1/tasks/:id/parent — move_subtask
   router.patch('/tasks/:id/parent', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${req.params.id}`);
+      if (!ctx) return;
       const subtaskId = parseInt(req.params.id, 10);
       if (isNaN(subtaskId)) {
         res.status(400).json({ error: 'Invalid task ID' });
@@ -546,6 +666,7 @@ export function createRestRouter(
       }
 
       const result = taskService.moveSubtask(subtaskId, newParentId);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'task', resourceId: subtaskId, target: newParentId === null ? undefined : String(newParentId) });
       res.json(result);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -562,6 +683,12 @@ export function createRestRouter(
   // GET /api/v1/agents/:name/queue — get_my_queue
   router.get('/agents/:name/queue', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'read', `queue:${req.params.name}`);
+      if (!ctx) return;
+      // "My queue" is identity-bound: in OIDC mode the verified alias must
+      // match the requested agent name.
+      const actor = requireActor(req, res, ctx, audit, req.params.name);
+      if (actor === null) return;
       const includeDescriptionResult = parseQueryBool(
         req.query.include_description as string | undefined,
         'include_description'
@@ -570,7 +697,7 @@ export function createRestRouter(
         res.status(400).json({ error: includeDescriptionResult.error });
         return;
       }
-      const tasks = taskService.getQueue(req.params.name, includeDescriptionResult.value);
+      const tasks = taskService.getQueue(actor ?? req.params.name, includeDescriptionResult.value);
       res.json(tasks);
     } catch (e) {
       res.status(400).json({ error: e instanceof Error ? e.message : String(e) });
@@ -580,11 +707,23 @@ export function createRestRouter(
   // POST /api/v1/agents/:name/signup — signup_for_task
   router.post('/agents/:name/signup', (req: Request, res: Response) => {
     try {
-      const task = taskService.signupForTask(req.params.name);
+      const ctx = requireAction(req, res, auth, audit, 'write', 'signup');
+      if (!ctx) return;
+      // The signup agent is the acting identity: in OIDC mode the verified
+      // alias replaces the URL parameter (mismatch is rejected).
+      const actor = requireActor(req, res, ctx, audit, req.params.name);
+      if (actor === null) return;
+      const task = taskService.signupForTask(actor ?? req.params.name);
       if (!task) {
         res.status(404).json({ error: 'No idle tasks available for signup' });
         return;
       }
+      auditMutation(audit, ctx, {
+        outcome: 'allow',
+        action: 'write',
+        resourceType: 'task',
+        resourceId: task.id,
+      });
       res.json(task);
     } catch (e) {
       res.status(400).json({ error: e instanceof Error ? e.message : String(e) });
@@ -618,12 +757,33 @@ export function createRestRouter(
         return;
       }
 
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${taskId}`);
+      if (!ctx) return;
+      // The transferring agent is the acting identity (spoof prevention).
+      const actor = requireActor(req, res, ctx, audit, req.body.current_agent);
+      if (actor === null) return;
+      // Transferring to a different agent than yourself requires 'assign'.
+      if (
+        actor !== undefined &&
+        req.body.new_agent !== actor &&
+        !requireAction(req, res, auth, audit, 'assign', `task:${taskId}`)
+      ) {
+        return;
+      }
+
       const result = taskService.moveTask(
         taskId,
-        req.body.current_agent,
+        actor ?? req.body.current_agent,
         req.body.new_agent,
         req.body.comment
       );
+      auditMutation(audit, ctx, {
+        outcome: 'allow',
+        action: 'write',
+        resourceType: 'task',
+        resourceId: taskId,
+        target: req.body.new_agent,
+      });
       res.json(result);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -640,6 +800,7 @@ export function createRestRouter(
   // GET /api/v1/queues — list_queues
   router.get('/queues', (_req: Request, res: Response) => {
     try {
+      if (!requireAction(_req, res, auth, audit, 'read', 'queue')) return;
       const queues = queueService.listQueues();
       res.json(queues);
     } catch (e) {
@@ -650,6 +811,7 @@ export function createRestRouter(
   // GET /api/v1/queues/:name/stats — get_queue_stats
   router.get('/queues/:name/stats', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `queue:${req.params.name}`)) return;
       const stats = queueService.getQueueStats(req.params.name);
       res.json(stats);
     } catch (e) {
@@ -660,6 +822,8 @@ export function createRestRouter(
   // POST /api/v1/queues/:name/tasks — add_task_to_queue
   router.post('/queues/:name/tasks', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `queue:${req.params.name}`);
+      if (!ctx) return;
       const taskId = parseInt(req.body?.task_id, 10);
       if (isNaN(taskId)) {
         res.status(400).json({ error: 'task_id is required and must be a number' });
@@ -667,6 +831,7 @@ export function createRestRouter(
       }
 
       const task = queueService.addTaskToQueue(taskId, req.params.name);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'task', resourceId: taskId, target: req.params.name });
       res.json(task);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -681,6 +846,7 @@ export function createRestRouter(
   // GET /api/v1/queues/:name/tasks — get_queue_tasks
   router.get('/queues/:name/tasks', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `queue:${req.params.name}`)) return;
       // Validate query parameters
       const statusResult = parseQueryStatus(req.query.status as string | undefined);
       if (statusResult.error) {
@@ -759,7 +925,10 @@ export function createRestRouter(
   // DELETE /api/v1/queues/:name/tasks — clear_queue
   router.delete('/queues/:name/tasks', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'manage', `queue:${req.params.name}`);
+      if (!ctx) return;
       const count = queueService.clearQueue(req.params.name);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'manage', resourceType: 'queue', resourceId: req.params.name, detail: `cleared ${count} task(s)` });
       res.json({ success: true, queue_name: req.params.name, tasks_removed: count });
     } catch (e) {
       res.status(400).json({ error: e instanceof Error ? e.message : String(e) });
@@ -769,6 +938,8 @@ export function createRestRouter(
   // DELETE /api/v1/tasks/:id/queue — remove_task_from_queue
   router.delete('/tasks/:id/queue', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${req.params.id}`);
+      if (!ctx) return;
       const taskId = parseInt(req.params.id, 10);
       if (isNaN(taskId)) {
         res.status(400).json({ error: 'Invalid task ID' });
@@ -776,6 +947,7 @@ export function createRestRouter(
       }
 
       const task = queueService.removeTaskFromQueue(taskId);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'task', resourceId: taskId });
       res.json(task);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -790,6 +962,8 @@ export function createRestRouter(
   // PATCH /api/v1/tasks/:id/queue — move_task_to_queue
   router.patch('/tasks/:id/queue', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${req.params.id}`);
+      if (!ctx) return;
       const taskId = parseInt(req.params.id, 10);
       if (isNaN(taskId)) {
         res.status(400).json({ error: 'Invalid task ID' });
@@ -805,6 +979,7 @@ export function createRestRouter(
       }
 
       const task = queueService.moveTaskToQueue(taskId, newQueueName);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'task', resourceId: taskId, target: newQueueName });
       res.json(task);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -821,6 +996,10 @@ export function createRestRouter(
   // POST /api/v1/tasks/:id/comments — add_comment
   router.post('/tasks/:id/comments', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${req.params.id}`);
+      if (!ctx) return;
+      const actor = requireActor(req, res, ctx, audit, req.body?.created_by);
+      if (actor === null) return;
       const taskId = parseInt(req.params.id, 10);
       if (isNaN(taskId)) {
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
@@ -836,8 +1015,9 @@ export function createRestRouter(
       const comment = commentService.create({
         task_id: taskId,
         content: req.body.content,
-        created_by: req.body.created_by,
+        created_by: actor ?? req.body.created_by,
       });
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'comment', resourceId: comment.id });
       res.status(201).json(comment);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -852,6 +1032,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:id/comments — list_comments
   router.get('/tasks/:id/comments', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.id}`)) return;
       const comments = commentService.listByTask(parseInt(req.params.id, 10));
       res.json(comments);
     } catch (e) {
@@ -862,6 +1043,8 @@ export function createRestRouter(
   // PATCH /api/v1/comments/:id — update_comment
   router.patch('/comments/:id', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `comment:${req.params.id}`);
+      if (!ctx) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid comment ID: ${req.params.id}` });
@@ -875,6 +1058,7 @@ export function createRestRouter(
       }
 
       const comment = commentService.update(id, req.body.content);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'comment', resourceId: id });
       res.json(comment);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -889,12 +1073,15 @@ export function createRestRouter(
   // DELETE /api/v1/comments/:id — delete_comment
   router.delete('/comments/:id', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `comment:${req.params.id}`);
+      if (!ctx) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid comment ID: ${req.params.id}` });
         return;
       }
       commentService.delete(id);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'comment', resourceId: id });
       res.json({ success: true, id });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -909,6 +1096,7 @@ export function createRestRouter(
   // GET /api/v1/comments/:id — get_comment
   router.get('/comments/:id', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `comment:${req.params.id}`)) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid comment ID: ${req.params.id}` });
@@ -929,6 +1117,8 @@ export function createRestRouter(
   // POST /api/v1/comments/:id/move — move_comment
   router.post('/comments/:id/move', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `comment:${req.params.id}`);
+      if (!ctx) return;
       const commentId = parseInt(req.params.id, 10);
       if (isNaN(commentId)) {
         res.status(400).json({ error: `Invalid comment ID: ${req.params.id}` });
@@ -941,6 +1131,7 @@ export function createRestRouter(
       }
 
       const newComment = commentService.move(commentId, req.body.to_task_id);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'comment', resourceId: commentId, target: `task:${req.body.to_task_id}` });
       res.status(201).json(newComment);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -957,6 +1148,10 @@ export function createRestRouter(
   // POST /api/v1/tasks/:id/links — add_link
   router.post('/tasks/:id/links', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `task:${req.params.id}`);
+      if (!ctx) return;
+      const actor = requireActor(req, res, ctx, audit, req.body?.created_by);
+      if (actor === null) return;
       const taskId = parseInt(req.params.id, 10);
       if (isNaN(taskId)) {
         res.status(400).json({ error: `Invalid task ID: ${req.params.id}` });
@@ -982,8 +1177,9 @@ export function createRestRouter(
         task_id: taskId,
         url: req.body.url,
         description: req.body.description,
-        created_by: req.body.created_by,
+        created_by: actor ?? req.body.created_by,
       });
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'link', resourceId: link.id });
       res.status(201).json(link);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -998,6 +1194,7 @@ export function createRestRouter(
   // GET /api/v1/tasks/:id/links — list_links
   router.get('/tasks/:id/links', (req: Request, res: Response) => {
     try {
+      if (!requireAction(req, res, auth, audit, 'read', `task:${req.params.id}`)) return;
       const links = linkService.listByTask(parseInt(req.params.id, 10));
       res.json(links);
     } catch (e) {
@@ -1008,6 +1205,8 @@ export function createRestRouter(
   // PATCH /api/v1/links/:id — update_link
   router.patch('/links/:id', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `link:${req.params.id}`);
+      if (!ctx) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid link ID: ${req.params.id}` });
@@ -1033,6 +1232,7 @@ export function createRestRouter(
         url: req.body.url,
         description: req.body.description,
       });
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'link', resourceId: id });
       res.json(link);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1047,12 +1247,15 @@ export function createRestRouter(
   // DELETE /api/v1/links/:id — delete_link
   router.delete('/links/:id', (req: Request, res: Response) => {
     try {
+      const ctx = requireAction(req, res, auth, audit, 'write', `link:${req.params.id}`);
+      if (!ctx) return;
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) {
         res.status(400).json({ error: `Invalid link ID: ${req.params.id}` });
         return;
       }
       linkService.delete(id);
+      auditMutation(audit, ctx, { outcome: 'allow', action: 'write', resourceType: 'link', resourceId: id });
       res.json({ success: true, id });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

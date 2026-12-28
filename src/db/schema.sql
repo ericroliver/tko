@@ -73,3 +73,27 @@ CREATE TABLE IF NOT EXISTS task_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_history_task_id ON task_history(task_id);
+
+-- Auth audit table (append-only identity audit — TKO OIDC boundary)
+-- No foreign keys by design: task/comment/link deletion must never erase
+-- provenance. Historical/legacy rows carry auth_method='legacy-local'.
+CREATE TABLE IF NOT EXISTS auth_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+    outcome TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource_type TEXT,
+    resource_id TEXT,
+    issuer TEXT,
+    subject TEXT,
+    client_id TEXT,
+    kind TEXT,
+    actor_alias TEXT,
+    target TEXT,
+    correlation_id TEXT,
+    auth_method TEXT NOT NULL,
+    detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_audit_ts ON auth_audit(ts);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_subject ON auth_audit(subject);

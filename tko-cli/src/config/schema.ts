@@ -3,6 +3,12 @@ import { z } from 'zod';
 export const ProfileSchema = z.object({
   url: z.string().url(),
   agent: z.string().optional(),
+  // Auth settings (OIDC plan Phase 3). Credentials are never stored here —
+  // only these non-secret configuration fields.
+  issuer: z.string().optional(),
+  clientId: z.string().optional(),
+  audience: z.string().optional(),
+  scope: z.string().optional(),
 });
 
 export const ConfigSchema = z.object({
@@ -13,6 +19,10 @@ export const ConfigSchema = z.object({
   timeout: z.number().default(30000),
   profiles: z.record(ProfileSchema).optional(),
   activeProfile: z.string().optional(),
+  issuer: z.string().optional(),
+  clientId: z.string().optional(),
+  audience: z.string().optional(),
+  scope: z.string().optional(),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

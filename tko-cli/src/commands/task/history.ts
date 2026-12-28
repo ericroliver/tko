@@ -36,7 +36,7 @@ export function createTaskHistoryCommand(task: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const history = await client.getTaskHistory(parseInt(id, 10));
 
         if (command.optsWithGlobals().json) {

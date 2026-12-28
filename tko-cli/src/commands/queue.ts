@@ -39,7 +39,7 @@ export function createQueueCommands(program: Command): void {
           }
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const queueData = await client.getMyQueue(agentName);
 
         const formatter = createFormatter(config.outputFormat, {
@@ -76,7 +76,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const queues = await client.listQueues();
 
         const formatter = createFormatter(config.outputFormat, {
@@ -112,7 +112,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const stats = await client.getQueueStats(queueName);
 
         // Use stats formatter for better output
@@ -156,7 +156,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         const filters = {
           queue_name: queueName,
@@ -225,7 +225,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.addTaskToQueue(task_id, queueName);
 
         console.log(chalk.green(`✓ Task #${task_id} added to queue "${queueName}"`));
@@ -262,7 +262,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.removeTaskFromQueue(task_id);
 
         console.log(chalk.green(`✓ Task #${task_id} removed from queue`));
@@ -299,7 +299,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.moveTaskToQueue(task_id, newQueue);
 
         console.log(chalk.green(`✓ Task #${task_id} moved to queue "${newQueue}"`));
@@ -341,7 +341,7 @@ export function createQueueCommands(program: Command): void {
           process.exit(0);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.clearQueue(queueName);
 
         console.log(chalk.green(`✓ All tasks removed from queue "${queueName}"`));

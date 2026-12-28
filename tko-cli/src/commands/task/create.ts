@@ -55,7 +55,7 @@ export function createTaskCreateCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         // Resolve description: use stdin if --stdin flag is set, otherwise use -d option
         const description = await resolveContent(options.stdin, options.description);

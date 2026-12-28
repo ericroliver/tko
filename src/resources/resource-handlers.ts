@@ -11,6 +11,7 @@ import {
 import { TaskService, CommentService, LinkService } from '../services/index.js';
 import { QueueService } from '../services/queue-service.js';
 import { resourceDefinitions, parseResourceUri } from './resource-definitions.js';
+import { assertAllowed, type AuthContext } from '../auth/index.js';
 import {
   handleTaskResource,
   handleTaskCommentsResource,
@@ -29,13 +30,17 @@ import {
 
 /**
  * Register MCP resource handlers with the server
+ *
+ * @param authCtx per-request auth context (TKO 2). Undefined means legacy
+ *   local trust: resources are served unauthenticated.
  */
 export function registerResourceHandlers(
   server: Server,
   taskService: TaskService,
   commentService: CommentService,
   linkService: LinkService,
-  queueService: QueueService
+  queueService: QueueService,
+  authCtx?: AuthContext
 ): void {
   // Handler for resources/list request
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
@@ -47,6 +52,17 @@ export function registerResourceHandlers(
   // Handler for resources/read request
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const { uri } = request.params;
+
+    // MCP resource reads are an access path of their own — enforce the same
+    // read policy as tools/REST (TKO 2). Legacy contexts are unaffected.
+    if (authCtx && authCtx.mode === 'required') {
+      try {
+        assertAllowed(authCtx, 'read', uri);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Error reading resource ${uri}: ${message}`);
+      }
+    }
 
     try {
       // Parse the URI to determine resource type and parameters

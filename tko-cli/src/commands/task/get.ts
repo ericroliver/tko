@@ -42,7 +42,7 @@ export function createTaskGetCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const task = (await client.getTask(parseInt(id))) as Record<string, unknown> | null;
 
         if (!task) {

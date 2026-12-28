@@ -53,6 +53,30 @@ export class DatabaseClient {
    * Run database migrations for schema changes
    */
   private runMigrations(): void {
+    // Migration: Create the append-only auth_audit table (TKO OIDC boundary).
+    // Idempotent; no foreign keys so provenance survives task deletion.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS auth_audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+          outcome TEXT NOT NULL,
+          action TEXT NOT NULL,
+          resource_type TEXT,
+          resource_id TEXT,
+          issuer TEXT,
+          subject TEXT,
+          client_id TEXT,
+          kind TEXT,
+          actor_alias TEXT,
+          target TEXT,
+          correlation_id TEXT,
+          auth_method TEXT NOT NULL,
+          detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_auth_audit_ts ON auth_audit(ts);
+      CREATE INDEX IF NOT EXISTS idx_auth_audit_subject ON auth_audit(subject);
+    `);
+
     // Migration: Add parent_task_id column if it doesn't exist
     if (!this.columnExists('tasks', 'parent_task_id')) {
       this.db.exec(`

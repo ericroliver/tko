@@ -71,7 +71,7 @@ export function createTaskListCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         const filters: TaskFilters = {};
         if (options.assignedTo) filters.assigned_to = options.assignedTo;

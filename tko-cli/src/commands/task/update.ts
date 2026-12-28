@@ -55,7 +55,7 @@ export function createTaskUpdateCommand(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
 
         // Build update params
         const updates: UpdateTaskParams = { id: parseInt(id) };
