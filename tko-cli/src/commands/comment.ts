@@ -64,7 +64,7 @@ export function createCommentCommands(program: Command): void {
 
         const createdBy = options.createdBy || config.agent;
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const result = await client.addComment(parseInt(taskId), resolvedContent, createdBy);
 
         if (command.optsWithGlobals().json) {
@@ -114,7 +114,7 @@ export function createCommentCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const result = await client.listComments(parseInt(taskId));
         let output: unknown = result;
 
@@ -163,7 +163,7 @@ export function createCommentCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const result = await client.getComment(parseInt(commentId));
 
         // Cross-check (task #478): silently printing a comment from an
@@ -215,7 +215,7 @@ export function createCommentCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         const result = await client.moveComment(parseInt(commentId), parseInt(toTaskId));
 
         if (command.optsWithGlobals().json) {
@@ -283,7 +283,7 @@ export function createCommentCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.updateComment(parseInt(commentId), resolvedContent);
 
         if (!command.optsWithGlobals().json) {
@@ -316,7 +316,7 @@ export function createCommentCommands(program: Command): void {
           process.exit(1);
         }
 
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.deleteComment(parseInt(commentId));
 
         if (!command.optsWithGlobals().json) {

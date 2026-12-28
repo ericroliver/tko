@@ -9,6 +9,7 @@ import { createSignupCommand } from './commands/signup.js';
 import { createMoveCommand } from './commands/move.js';
 import { createCommentCommands } from './commands/comment.js';
 import { createLinkCommands } from './commands/link.js';
+import { createAuthCommands } from './commands/auth.js';
 import { ensureConnected } from './client/connection.js';
 import { loadConfig } from './config/loader.js';
 
@@ -27,6 +28,9 @@ export function createCLI(): Command {
 
   // Config commands
   createConfigCommands(program);
+
+  // Auth commands (OIDC login/logout/status)
+  createAuthCommands(program);
 
   // Task commands
   createTaskCommands(program);
@@ -70,7 +74,7 @@ export function createCLI(): Command {
         }
 
         const startedAt = Date.now();
-        const client = await ensureConnected(config.url);
+        const client = await ensureConnected(config.url, config);
         await client.listQueues();
         const latencyMs = Date.now() - startedAt;
 

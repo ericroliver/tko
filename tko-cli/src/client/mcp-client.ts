@@ -1,6 +1,15 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { createAuthedFetch } from '../auth/authed-fetch.js';
+import type { AuthHeaderProvider, FetchLike } from '../auth/types.js';
+
+export interface TKOClientOptions {
+  /** Auth header provider; when absent the client sends no Authorization header. */
+  auth?: AuthHeaderProvider;
+  /** Base fetch underneath the auth wrapper (test injection). */
+  fetchImpl?: FetchLike;
+}
 
 export interface CreateTaskParams {
   title: string;
@@ -75,8 +84,21 @@ export class TKOClient {
   private transport: StreamableHTTPClientTransport;
   private connected: boolean = false;
 
-  constructor(private serverUrl: string) {
-    this.transport = new StreamableHTTPClientTransport(new URL(serverUrl));
+  constructor(
+    private serverUrl: string,
+    options?: TKOClientOptions
+  ) {
+    // When an auth provider is present every HTTP request made by the
+    // transport (initialize, tool calls, GET streams, DELETE, reconnects)
+    // goes through the authed fetch wrapper; without one the client behaves
+    // exactly as before (no Authorization header — legacy/local servers).
+    const fetchOption = options?.auth
+      ? { fetch: createAuthedFetch(options.auth, options?.fetchImpl ?? fetch) }
+      : undefined;
+    this.transport = new StreamableHTTPClientTransport(
+      new URL(serverUrl),
+      fetchOption
+    );
 
     this.client = new Client(
       {

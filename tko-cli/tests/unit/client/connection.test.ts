@@ -24,7 +24,7 @@ describe('CLI connection lifecycle', () => {
     expect(first.disconnect).toHaveBeenCalledOnce();
     const second = await ensureConnected('http://other:3000/mcp');
     expect(second).not.toBe(first);
-    expect(TKOClient).toHaveBeenLastCalledWith('http://other:3000/mcp');
+    expect(TKOClient).toHaveBeenLastCalledWith('http://other:3000/mcp', { auth: expect.anything() });
   });
   it('propagates connection failure and allows retry', async () => {
     const client = getClient('http://localhost:3000/mcp');
